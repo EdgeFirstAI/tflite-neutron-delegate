@@ -196,6 +196,35 @@ class NeutronDelegateKernel : public SimpleDelegateKernelInterface {
 
 
   TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) override {
+    if (!enableZerocp) {
+      std::unordered_set<int> seen_tensors;
+      for (int tensor_index : TfLiteIntArrayView(node->inputs))
+        seen_tensors.insert(tensor_index);
+      for (int tensor_index : TfLiteIntArrayView(node->outputs))
+        seen_tensors.insert(tensor_index);
+
+      vector<int> internal_tensors;
+      for (const auto& op : operations) {
+        for (size_t index = 0; index < op.outputs.size(); ++index) {
+          // Converted-model scratch is owned by the driver.
+          if (options.model_type == NeutronModelType_CONVERTOR &&
+              index == op.outputs.size() - 3)
+            continue;
+          int tensor_index = op.outputs[index];
+          if (context->tensors[tensor_index].bytes > 0 &&
+              seen_tensors.insert(tensor_index).second)
+            internal_tensors.push_back(tensor_index);
+        }
+      }
+
+      // Outputs hidden inside a partition still need buffers during Eval().
+      TfLiteIntArray* temporaries =
+          ConvertVectorToTfLiteIntArray(internal_tensors);
+      TF_LITE_ENSURE(context, temporaries != nullptr);
+      TfLiteIntArrayFree(node->temporaries);
+      node->temporaries = temporaries;
+    }
+
     for (auto& op : operations) {
       if (op.isOpPrepared) {
           continue;
@@ -284,12 +313,21 @@ class NeutronDelegateKernel : public SimpleDelegateKernelInterface {
         for (int index = 0; index < delegate_op.inputs.size(); index ++) {
           auto tensor_index = delegate_op.inputs[index];
           auto tensor = &context->tensors[tensor_index];
+          TF_LITE_ENSURE_MSG(
+              context, tensor->bytes == 0 || tensor->data.raw != nullptr,
+              "Neutron delegate input tensor has no allocated buffer.");
           delegate_op.dcfg.inputs[index] = tensor->data.raw;
         }
 
         for (int index = 0; index < delegate_op.outputs.size(); index ++) {
           auto tensor_index = delegate_op.outputs[index];
           auto tensor = &context->tensors[tensor_index];
+          if (options.model_type != NeutronModelType_CONVERTOR ||
+              index != delegate_op.outputs.size() - 3) {
+            TF_LITE_ENSURE_MSG(
+                context, tensor->bytes == 0 || tensor->data.raw != nullptr,
+                "Neutron delegate output tensor has no allocated buffer.");
+          }
           delegate_op.dcfg.outputs[index] = tensor->data.raw;
         }
       }
